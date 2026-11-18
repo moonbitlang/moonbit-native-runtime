@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#define _GNU_SOURCE // for `O_PATH`
+
 #include <stdint.h>
 #include <moonbit.h>
 
@@ -25,6 +27,7 @@
 
 #include <winsock2.h>
 #include <windows.h>
+#include <winternl.h>
 #include <stddef.h>
 #include <stdio.h>
 
@@ -32,6 +35,8 @@
 #include <pathcch.h>
 #pragma comment(lib, "Pathcch.lib")
 #endif
+
+#pragma comment(lib, "ntdll.lib")
 
 typedef LPWSTR os_string_t;
 
@@ -95,6 +100,302 @@ void *moonbit_rt_get_current_worker();
 int32_t moonbit_rt_enter_cancellable_region(void *worker);
 void moonbit_rt_leave_cancellable_region(void *worker);
 
+
+// NT APIs used by the runtime
+#ifdef _WIN32
+
+static
+HMODULE ntdll_handle = NULL;
+
+#define DECLARE_NT_FUNCTION_GENERIC(ret, name, args, FAILURE, RETURN, ...) \
+  typedef ret (NTAPI *pfn_##name)(__VA_ARGS__); \
+  static ret NTAPI name##_loader(__VA_ARGS__); \
+  static pfn_##name name = & name##_loader; \
+  static ret NTAPI name##_loader(__VA_ARGS__) { \
+    if (!ntdll_handle) { \
+      ntdll_handle = GetModuleHandleW(L"ntdll"); \
+      if (!ntdll_handle) FAILURE; \
+    } \
+    pfn_##name f = (pfn_##name)GetProcAddress(ntdll_handle, #name); \
+    if (!f) FAILURE; \
+    name = f; \
+    RETURN f args; \
+  }
+
+#ifndef STATUS_PROCEDURE_NOT_FOUND
+#define STATUS_PROCEDURE_NOT_FOUND ((NTSTATUS)0xC000007AL)
+#endif
+
+#define DECLARE_NT_FUNCTION_WITH_STATUS(name, args, ...) \
+  DECLARE_NT_FUNCTION_GENERIC(NTSTATUS, name, args, return STATUS_PROCEDURE_NOT_FOUND, return, __VA_ARGS__)
+
+#define DECLARE_VOID_NT_FUNCTION(name, args, ...) \
+  DECLARE_NT_FUNCTION_GENERIC(VOID, name, args, return, (void), __VA_ARGS__)
+
+#define DECLARE_NT_FUNCTION(ret, name, err_ret, args, ...) \
+  DECLARE_NT_FUNCTION_GENERIC(ret, name, args, return err_ret, return, __VA_ARGS__)
+
+DECLARE_NT_FUNCTION(
+  ULONG, RtlIsDosDeviceName_U,
+  FALSE, (DosFileName),
+  PCWSTR DosFileName
+)
+
+// `RTL_RELATIVE_NAME_U` is not exposed by the Windows SDK's `winternl.h`.
+typedef struct _RTL_RELATIVE_NAME_U {
+  UNICODE_STRING RelativeName;
+  HANDLE ContainingDirectory;
+  PVOID CurDirRef;
+} RTL_RELATIVE_NAME_U, *PRTL_RELATIVE_NAME_U;
+
+DECLARE_NT_FUNCTION_WITH_STATUS(
+  RtlDosPathNameToRelativeNtPathName_U_WithStatus, (DosFileName, NtFileName, FilePart, RelativeName),
+  PCWSTR DosFileName,
+  PUNICODE_STRING NtFileName,
+  PWSTR *FilePart,
+  PRTL_RELATIVE_NAME_U RelativeName
+)
+
+DECLARE_VOID_NT_FUNCTION(
+  RtlReleaseRelativeName, (RelativeName),
+  PRTL_RELATIVE_NAME_U RelativeName
+)
+
+#endif // #ifdef _WIN32
+
+
+// ===== generic open function =====
+
+enum OpenAccessMode {
+  ReadOnly = 0,
+  WriteOnly = 1,
+  ReadWrite = 2,
+  ListDirectory = 3,
+  ReadAttributes = 4,
+  DeleteAccess = 5
+};
+
+struct OpenOption {
+  enum OpenAccessMode access_mode;
+  int32_t follow_symlink;
+  int32_t is_async;
+  int32_t create_mode;
+  int32_t append;
+  int32_t sync_mode;
+  int32_t permission;
+};
+
+static
+HANDLE moonbit_rt_open_sync(
+  HANDLE parent,
+  os_string_t filename,
+  struct OpenOption *options
+) {
+  void *worker = moonbit_rt_get_current_worker();
+
+#ifdef _WIN32
+
+  static ACCESS_MASK access_flags[] = {
+    GENERIC_READ,
+    GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+    GENERIC_READ | GENERIC_WRITE,
+    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    FILE_READ_ATTRIBUTES,
+    DELETE
+  };
+  static ULONG create_modes[] = {
+    FILE_OPEN,
+    FILE_OVERWRITE,
+    FILE_OPEN_IF,
+    FILE_OVERWRITE_IF,
+    FILE_CREATE
+  };
+  static ULONG sync_flags[] = { 0, FILE_WRITE_THROUGH, FILE_WRITE_THROUGH };
+
+  ULONG create_options = sync_flags[options->sync_mode];
+  if (!options->is_async)
+    create_options |= FILE_SYNCHRONOUS_IO_NONALERT;
+
+  if (!options->follow_symlink)
+    create_options |= FILE_OPEN_REPARSE_POINT;
+
+  if (options->access_mode == ListDirectory)
+    create_options |= FILE_DIRECTORY_FILE;
+
+  ACCESS_MASK access_flag = access_flags[options->access_mode];
+
+  if (options->append && (options->access_mode == WriteOnly || options->access_mode == ReadWrite))
+    access_flag = (access_flag ^ GENERIC_WRITE) | FILE_APPEND_DATA;
+
+  if (!options->is_async)
+    access_flag |= SYNCHRONIZE;
+
+  int relative_open = parent != INVALID_HANDLE_VALUE;
+  UNICODE_STRING nt_name = { 0 };
+  RTL_RELATIVE_NAME_U relative_name = { 0 };
+  PUNICODE_STRING object_name = &nt_name;
+  HANDLE root_directory = parent;
+  NTSTATUS nt_status;
+
+  if (relative_open) {
+    // With an explicit parent, `filename` is already an NT relative path.
+    int filename_len = lstrlenW(filename);
+    if (filename_len > 32767) {
+      SetLastError(ERROR_FILENAME_EXCED_RANGE);
+      return INVALID_HANDLE_VALUE;
+    }
+    nt_name.Length = (USHORT)(filename_len * sizeof(WCHAR));
+    nt_name.MaximumLength = nt_name.Length;
+    nt_name.Buffer = filename;
+  } else {
+    nt_status = RtlDosPathNameToRelativeNtPathName_U_WithStatus(
+      filename,
+      &nt_name,
+      NULL,
+      &relative_name
+    );
+    if (!NT_SUCCESS(nt_status)) {
+      SetLastError(RtlNtStatusToDosError(nt_status));
+      return INVALID_HANDLE_VALUE;
+    }
+
+    root_directory = NULL;
+    if (relative_name.RelativeName.Length != 0) {
+      object_name = &relative_name.RelativeName;
+      root_directory = relative_name.ContainingDirectory;
+    }
+  }
+
+  OBJECT_ATTRIBUTES object_attributes;
+  InitializeObjectAttributes(
+    &object_attributes,
+    object_name,
+    OBJ_CASE_INSENSITIVE,
+    root_directory,
+    NULL
+  );
+
+  HANDLE result = INVALID_HANDLE_VALUE;
+  int err = ERROR_SUCCESS;
+
+  while (1) {
+    IO_STATUS_BLOCK io_status;
+
+    if (moonbit_rt_enter_cancellable_region(worker)) {
+      err = ERROR_OPERATION_ABORTED;
+      break;
+    }
+
+    result = INVALID_HANDLE_VALUE;
+    nt_status = NtCreateFile(
+      &result,
+      access_flag, // desired access
+      &object_attributes,
+      &io_status,
+      NULL, // allocation size
+      FILE_ATTRIBUTE_NORMAL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, // shared mode
+      create_modes[options->create_mode], // creation
+      create_options,
+      NULL, // extended attributes
+      0 // extended attributes length
+    );
+    moonbit_rt_leave_cancellable_region(worker);
+
+    if (NT_SUCCESS(nt_status))
+      break;
+
+    // handle error
+    result = INVALID_HANDLE_VALUE;
+    err = RtlNtStatusToDosError(nt_status);
+    if (err != ERROR_PIPE_BUSY || relative_open)
+      break;
+
+    // We are trying to open a named pipe, but no pipe instance is available,
+    // so wait until any instance is available.
+    // This wait is cancellable via `CancelSynchronousIo`.
+    if (moonbit_rt_enter_cancellable_region(worker)) {
+      err = ERROR_OPERATION_ABORTED;
+      break;
+    }
+
+    BOOL status = WaitNamedPipeW(filename, NMPWAIT_WAIT_FOREVER);
+    moonbit_rt_leave_cancellable_region(worker);
+
+    if (!status) {
+      err = GetLastError();
+      break;
+    }
+  }
+
+  if (!relative_open) {
+    RtlReleaseRelativeName(&relative_name);
+    RtlFreeUnicodeString(&nt_name);
+  }
+
+  if (result == INVALID_HANDLE_VALUE)
+    SetLastError(err);
+  return result;
+
+// #ifdef _WIN32
+#else
+
+  static int access_flags[] = {
+    O_RDONLY,
+    O_WRONLY,
+    O_RDWR,
+    O_RDONLY,
+    O_RDONLY,
+    O_RDONLY
+  };
+  static int create_modes[] = {
+    0,
+    O_TRUNC,
+    O_CREAT,
+    O_CREAT | O_TRUNC,
+    O_CREAT | O_EXCL
+  };
+  static int sync_flags[] = { 0, O_DSYNC, O_SYNC };
+
+  int flags =
+    access_flags[options->access_mode]
+    | sync_flags[options->sync_mode]
+    | create_modes[options->create_mode]
+    | O_CLOEXEC;
+
+  if (options->append)
+    flags |= O_APPEND;
+
+  if (options->access_mode == ListDirectory)
+    flags |= O_DIRECTORY;
+
+  if (!options->follow_symlink)
+# ifdef __linux__
+    flags |= O_NOFOLLOW;
+# elif defined(__MACH__)
+    flags |= O_SYMLINK;
+# else
+    ; // unsupported OS
+# endif
+
+  if (moonbit_rt_enter_cancellable_region(worker)) {
+    errno = EINTR;
+    return -1;
+  }
+
+  int dirfd = parent < 0 ? AT_FDCWD : parent;
+  int ret = openat(dirfd, filename, flags, options->permission);
+
+#ifdef __linux__
+  if (ret < 0 && errno == ELOOP && !options->follow_symlink)
+    ret = openat(dirfd, filename, flags | O_PATH, options->permission);
+#endif
+
+  moonbit_rt_leave_cancellable_region(worker);
+  return ret;
+
+#endif
+}
 
 // ===== stat related helpers =====
 
@@ -409,23 +710,16 @@ int32_t moonbit_generic_stat(
    HANDLE handle;
    if (file->kind == BY_HANDLE) {
      handle = file->fd;
-   } else if (file->path_spec.parent != INVALID_HANDLE_VALUE) {
-     SetLastError(ERROR_NOT_SUPPORTED);
-     return -1;
    } else {
-     DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS;
-     if (!file->path_spec.follow_symlink)
-       flags |= FILE_FLAG_OPEN_REPARSE_POINT;
-
-     handle = CreateFileW(
-       file->path_spec.path,
-       FILE_READ_ATTRIBUTES, // desired access
-       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, // shared mode
-       NULL, // security attributes
-       OPEN_EXISTING, // creation mode
-       flags, // flags and attributes
-       NULL // template file
-     );
+     struct OpenOption options;
+     options.access_mode = ReadAttributes;
+     options.follow_symlink = file->path_spec.follow_symlink;
+     options.is_async = 0;
+     options.create_mode = 0;
+     options.append = 0;
+     options.sync_mode = 0;
+     options.permission = 0;
+     handle = moonbit_rt_open_sync(file->path_spec.parent, file->path_spec.path, &options);
      if (handle == INVALID_HANDLE_VALUE)
        return -1;
    }
@@ -942,121 +1236,12 @@ int32_t moonbit_rt_statx_sync(
   return moonbit_generic_stat(&file, request, buf, buf_len);
 }
 
-// ===== open job =====
+// ===== openat job =====
 
-static
-HANDLE moonbit_rt_open_sync(
-  os_string_t filename,
-  int32_t access_mode,
-  int32_t is_async,
-  int32_t create_mode,
-  int32_t append,
-  int32_t sync_mode,
-  int32_t permission
-) {
-  void *worker = moonbit_rt_get_current_worker();
-
-#ifdef _WIN32
-
-  static int access_flags[] = {
-    GENERIC_READ,
-    GENERIC_WRITE,
-    GENERIC_READ | GENERIC_WRITE,
-    FILE_LIST_DIRECTORY
-  };
-  static int create_modes[] = { OPEN_EXISTING, TRUNCATE_EXISTING, OPEN_ALWAYS, CREATE_ALWAYS, CREATE_NEW };
-  static int sync_flags[] = { 0, FILE_FLAG_WRITE_THROUGH, FILE_FLAG_WRITE_THROUGH };
-
-  DWORD flags =
-    FILE_ATTRIBUTE_NORMAL
-    | FILE_FLAG_BACKUP_SEMANTICS
-    | sync_flags[sync_mode];
-
-  if (is_async)
-    flags |= FILE_FLAG_OVERLAPPED;
-
-  DWORD access_flag = access_flags[access_mode];
-  if (append)
-    access_flag = (access_flag ^ GENERIC_WRITE) | FILE_APPEND_DATA;
-
-  while (1) {
-    if (moonbit_rt_enter_cancellable_region(worker)) {
-      SetLastError(ERROR_OPERATION_ABORTED);
-      return INVALID_HANDLE_VALUE;
-    }
-
-    HANDLE result = CreateFileW(
-      filename,
-      access_flag, // desired access
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, // shared mode
-      NULL, // security attributes
-      create_modes[create_mode], // creation
-      flags, // flags and attributes. Note that we open files in synchronous mode
-      NULL // template file
-    );
-    moonbit_rt_leave_cancellable_region(worker);
-
-    if (result != INVALID_HANDLE_VALUE)
-      return result;
-
-    // handle error
-    int err = GetLastError();
-    if (err != ERROR_PIPE_BUSY)
-      return INVALID_HANDLE_VALUE;
-
-    // We are trying to open a named pipe, but no pipe instance is available,
-    // so wait until any instance is available.
-    // This wait is cancellable via `CancelSynchronousIo`.
-    if (moonbit_rt_enter_cancellable_region(worker)) {
-      SetLastError(ERROR_OPERATION_ABORTED);
-      return INVALID_HANDLE_VALUE;
-    }
-
-    BOOL status = WaitNamedPipeW(filename, NMPWAIT_WAIT_FOREVER);
-    moonbit_rt_leave_cancellable_region(worker);
-
-    if (!status)
-      return INVALID_HANDLE_VALUE;
-  }
-
-// #ifdef _WIN32
-#else
-
-  static int access_flags[] = { O_RDONLY, O_WRONLY, O_RDWR, O_RDONLY };
-  static int create_modes[] = {
-    0,
-    O_TRUNC,
-    O_CREAT,
-    O_CREAT | O_TRUNC,
-    O_CREAT | O_EXCL
-  };
-  static int sync_flags[] = { 0, O_DSYNC, O_SYNC };
-
-  int flags =
-    access_flags[access_mode]
-    | sync_flags[sync_mode]
-    | create_modes[create_mode];
-  if (append) flags |= O_APPEND;
-
-  if (moonbit_rt_enter_cancellable_region(worker)) {
-    errno = EINTR;
-    return -1;
-  }
-
-  int ret = open(filename, flags | O_CLOEXEC, permission);
-  moonbit_rt_leave_cancellable_region(worker);
-  return ret;
-
-#endif
-}
-
-struct open_job {
+struct openat_job {
+  HANDLE parent;
   os_string_t filename;
-  int access_mode;
-  int create_mode;
-  int append;
-  int sync_mode;
-  int permission;
+  struct OpenOption options;
   HANDLE result;
 
   uint32_t stat_request;
@@ -1065,21 +1250,17 @@ struct open_job {
 };
 
 static
-void free_open_job(struct open_job *job) {
+void free_openat_job(struct openat_job *job) {
   moonbit_decref(job->filename);
   moonbit_decref(job->stat_buf);
 }
 
 static
-int32_t open_job_worker(struct open_job *job, int32_t *err_out) {
+int32_t openat_job_worker(struct openat_job *job, int32_t *err_out) {
   job->result = moonbit_rt_open_sync(
+    job->parent,
     job->filename,
-    job->access_mode,
-    job->access_mode == 3, // only handles opened for `ReadDirectoryChangesW` need to be overlapped
-    job->create_mode,
-    job->append,
-    job->sync_mode,
-    job->permission
+    &job->options
   );
 
   // Retrieve basic stat about the newly opened file in the same job
@@ -1120,7 +1301,8 @@ int32_t open_job_worker(struct open_job *job, int32_t *err_out) {
 
 
 MOONBIT_EXPORT
-struct open_job *moonbit_rt_make_open_job(
+struct openat_job *moonbit_rt_make_openat_job(
+  HANDLE parent,
   os_string_t filename,
   int access_mode,
   int create_mode,
@@ -1131,13 +1313,16 @@ struct open_job *moonbit_rt_make_open_job(
   void *stat_buf,
   int32_t stat_buf_len
 ) {
-  struct open_job *job = MAKE_JOB(open, 0);
+  struct openat_job *job = MAKE_JOB(openat, 0);
+  job->parent = parent;
   job->filename = filename;
-  job->access_mode = access_mode;
-  job->create_mode = create_mode;
-  job->append = append;
-  job->sync_mode = sync_mode;
-  job->permission = permission;
+  job->options.access_mode = access_mode;
+  job->options.is_async = access_mode == ListDirectory; // for `ReadDirectoryChangesW`
+  job->options.follow_symlink = 1; // TODO: expose this to end users
+  job->options.create_mode = create_mode;
+  job->options.append = append;
+  job->options.sync_mode = sync_mode;
+  job->options.permission = permission;
   job->stat_buf = stat_buf;
   job->stat_buf_len = stat_buf_len;
   job->stat_request = stat_request;
@@ -1145,8 +1330,45 @@ struct open_job *moonbit_rt_make_open_job(
 }
 
 MOONBIT_EXPORT
-HANDLE moonbit_rt_open_job_get_fd(struct open_job *job) {
+HANDLE moonbit_rt_openat_job_get_fd(struct openat_job *job) {
   return job->result;
+}
+
+// Keep the old open job entry points for runtime compatibility.
+MOONBIT_EXPORT
+struct openat_job *moonbit_rt_make_open_job(
+  os_string_t filename,
+  int access_mode,
+  int create_mode,
+  int append,
+  int sync_mode,
+  int permission,
+  uint32_t stat_request,
+  void *stat_buf,
+  int32_t stat_buf_len
+) {
+#ifdef _WIN32
+  HANDLE parent = INVALID_HANDLE_VALUE;
+#else
+  HANDLE parent = -1;
+#endif
+  return moonbit_rt_make_openat_job(
+    parent,
+    filename,
+    access_mode,
+    create_mode,
+    append,
+    sync_mode,
+    permission,
+    stat_request,
+    stat_buf,
+    stat_buf_len
+  );
+}
+
+MOONBIT_EXPORT
+HANDLE moonbit_rt_open_job_get_fd(struct openat_job *job) {
+  return moonbit_rt_openat_job_get_fd(job);
 }
 
 // ===== fstatx job, get properties of an existing fd =====
@@ -1483,6 +1705,111 @@ int32_t remove_job_worker(struct remove_job *job, int32_t *err_out) {
 MOONBIT_EXPORT
 struct remove_job *moonbit_rt_make_remove_job(os_string_t path) {
   struct remove_job *job = MAKE_JOB(remove, 0);
+  job->path = path;
+  return job;
+}
+
+// ===== removeat job, remove file from file system relative to a directory =====
+static
+int32_t moonbit_rt_removeat_sync(HANDLE parent, os_string_t path) {
+#ifdef _WIN32
+
+  struct OpenOption options;
+  options.access_mode = DeleteAccess;
+  options.follow_symlink = 0;
+  options.is_async = 0;
+  options.create_mode = 0;
+  options.append = 0;
+  options.sync_mode = 0;
+  options.permission = 0;
+
+  HANDLE handle = moonbit_rt_open_sync(parent, path, &options);
+  if (handle == INVALID_HANDLE_VALUE)
+    return -1;
+
+#if _WIN32_WINNT >= 0x0A00
+  FILE_DISPOSITION_INFO_EX info;
+  info.Flags =
+    FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+  BOOL ret = SetFileInformationByHandle(
+    handle,
+    FileDispositionInfoEx,
+    &info,
+    sizeof(info)
+  );
+#else
+  FILE_DISPOSITION_INFO info;
+  info.DeleteFile = TRUE;
+  BOOL ret = SetFileInformationByHandle(
+    handle,
+    FileDispositionInfo,
+    &info,
+    sizeof(info)
+  );
+#endif
+  DWORD err = ret ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(handle);
+
+  if (!ret)
+    SetLastError(err);
+
+  return ret ? 0 : -1;
+
+#elif defined(__MACH__)
+
+  int dirfd = parent < 0 ? AT_FDCWD : parent;
+  int ret = unlinkat(dirfd, path, 0);
+  // Darwin reports `EPERM` rather than EISDIR when unlinking a directory.
+  // However `EPERM` is not exclusive to this kind of error
+  if (ret < 0 && errno == EPERM) {
+    int err = errno;
+    ret = unlinkat(dirfd, path, AT_REMOVEDIR);
+    if (ret < 0 && errno == ENOTDIR)
+      errno = err;
+  }
+  return ret;
+
+#elif defined(__linux__)
+
+  int dirfd = parent < 0 ? AT_FDCWD : parent;
+  int ret = unlinkat(dirfd, path, 0);
+  if (ret < 0 && errno == EISDIR)
+    ret = unlinkat(dirfd, path, AT_REMOVEDIR);
+  return ret;
+
+#else
+
+  return remove(path);
+
+#endif
+}
+
+struct removeat_job {
+  HANDLE parent;
+  os_string_t path;
+};
+
+static
+void free_removeat_job(struct removeat_job *job) {
+  moonbit_decref(job->path);
+}
+
+static
+int32_t removeat_job_worker(struct removeat_job *job, int32_t *err_out) {
+  if (moonbit_rt_removeat_sync(job->parent, job->path) < 0) {
+    *err_out = GetLastError();
+    return -1;
+  }
+  return 0;
+}
+
+MOONBIT_EXPORT
+struct removeat_job *moonbit_rt_make_removeat_job(
+  HANDLE parent,
+  os_string_t path
+) {
+  struct removeat_job *job = MAKE_JOB(removeat, 0);
+  job->parent = parent;
   job->path = path;
   return job;
 }
@@ -2161,17 +2488,67 @@ struct realpath_job *moonbit_rt_make_realpath_job(os_string_t path) {
   return job;
 }
 
+#ifdef _WIN32
+// Win32 path resolution trims trailing dots and spaces from each component
+// and maps reserved device names (CON, PRN, etc.) to devices,
+// The `\\?` prefix prevent these special resolution rules.
+// So if the returned path may hit any of the above rules,
+// we must not trim the `\\?\` prefix or the meaning of the path changes.
+static
+int dos_path_is_exact(WCHAR *path, size_t len) {
+  size_t start = 0;
+  while (start < len) {
+    size_t end = start;
+    while (end < len && path[end] != L'\\')
+      end++;
+
+    if (end == start)
+      return 0;
+
+    if (path[end - 1] == L'.' || path[end - 1] == L' ')
+      return 0;
+
+    // temporarily turn the delimiter into nul for `RtlIsDosDeviceName_U`
+    if (end < len)
+      path[end] = 0;
+
+    BOOL is_dos_device = RtlIsDosDeviceName_U(path + start);
+
+    if (end < len)
+      path[end] = L'\\';
+
+    if (is_dos_device)
+      return 0;
+
+    start = end + 1;
+  }
+  return 1;
+}
+#endif
+
 MOONBIT_EXPORT
 char *moonbit_rt_get_realpath_result(struct realpath_job *job) {
 #ifdef _WIN32
+  size_t len = wcslen(job->result);
   if (wcsncmp(job->result, L"\\\\?\\UNC\\", 8) == 0) {
-    job->result[6] = L'\\';
-    return (char*)job->result + 6 * sizeof(WCHAR);
+    if (len - 6 >= MAX_PATH) {
+      return (char*)job->result;
+    }
+    if (dos_path_is_exact(job->result + 8, len - 8)) {
+      job->result[6] = L'\\';
+      return (char*)job->result + 6 * sizeof(WCHAR);
+    }
+    return (char*)job->result;
+  } else if (wcsncmp(job->result, L"\\\\?\\", 4) == 0) {
+    if (len - 4 >= MAX_PATH) {
+      return (char*)job->result;
+    }
+    if (dos_path_is_exact(job->result + 4, len - 4))
+      return (char*)job->result + 4 * sizeof(WCHAR);
+    return (char*)job->result;
+  } else {
+    return (char*)job->result;
   }
-  else if (wcsncmp(job->result, L"\\\\?\\", 4) == 0)
-    return (char*)job->result + 4 * sizeof(WCHAR);
-  else
-    return (char*)job->result + 8;
 #else
   return job->result;
 #endif

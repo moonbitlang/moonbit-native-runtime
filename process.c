@@ -41,6 +41,11 @@ typedef int HANDLE;
 #define P_PIDFD 3
 #endif
 
+#ifndef SYS_pidfd_open
+// the value is the same on all supported architectures
+#define SYS_pidfd_open 0x1b2
+#endif
+
 #endif
 
 #endif
@@ -55,7 +60,7 @@ int moonbit_rt_get_process_result(HANDLE handle, int32_t pid, int32_t *out) {
 #ifdef _WIN32
 
   // On Windows, `get_process_result` should only be called when the process has exited.
-  BOOL ret = GetExitCodeProcess(handle, out);
+  BOOL ret = GetExitCodeProcess(handle, (LPDWORD)out);
   return ret ? 0 : - 1;
 
 #else

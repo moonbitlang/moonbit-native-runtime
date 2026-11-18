@@ -53,6 +53,18 @@ void *memcpy(void *dst, const void *src, size_t n);
 #define MOONBIT_FFI_EXPORT
 #endif
 
+// Emitted on functions marked `#inline(never)`, so that the C compiler keeps
+// them out of line as well.
+#ifndef MOONBIT_NOINLINE
+#if defined(_MSC_VER)
+#define MOONBIT_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__) || defined(__TINYC__)
+#define MOONBIT_NOINLINE __attribute__((noinline))
+#else
+#define MOONBIT_NOINLINE
+#endif
+#endif
+
 // Initialize a compiled MoonBit library's runtime and module state with no
 // command-line arguments. The host must call this once before using exports.
 MOONBIT_FFI_EXPORT void moonbit_init(void);
@@ -178,7 +190,8 @@ typedef struct {
 #include <arm_neon.h>
 typedef uint8x16_t moonbit_v128_t;
 #define MOONBIT_V128_NEON 1
-#elif !defined(MOONBIT_NATIVE_NO_SYS_HEADER) && defined(__SSE2__)
+#elif !defined(MOONBIT_NATIVE_NO_SYS_HEADER) && \
+    (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64))
 #include <emmintrin.h>
 typedef __m128i moonbit_v128_t;
 #define MOONBIT_V128_SSE2 1

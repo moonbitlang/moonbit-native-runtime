@@ -56,9 +56,16 @@ typedef volatile int32_t atomic_int32_t;
 #include <poll.h>
 
 #ifdef __linux__
+
 #include <sys/syscall.h>
 #include <sys/inotify.h>
 #include <linux/version.h>
+
+#ifndef SYS_pidfd_open
+// the value is the same on all supported architectures
+#define SYS_pidfd_open 0x1b2
+#endif
+
 #endif
 
 #ifdef __MACH__

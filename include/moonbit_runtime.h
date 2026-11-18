@@ -274,8 +274,13 @@ void mi_free(void *ptr);
 
 #elif MOONBIT_ALLOCATOR == MOONBIT_ALLOCATOR_SYSTEM
 
+#ifdef MOONBIT_NATIVE_NO_SYS_HEADER
 void *malloc(size_t size);
 void free(void *ptr);
+#else
+#include <stdlib.h>
+#endif
+
 #define MOONBIT_MALLOC_RAW malloc
 #define MOONBIT_FREE_RAW free
 

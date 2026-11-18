@@ -1522,8 +1522,7 @@ MOONBIT_EXPORT void *moonbit_make_ref_valtype_array_raw(int32_t len,
     return moonbit_empty_ref_valtype_array;
   // the extra header is 4-byte but we allocate extra 8-byte for better
   // alignment
-  size_t const total_size =
-      len * valtype_size + sizeof(struct moonbit_object) + sizeof(void *);
+  size_t const total_size = len * valtype_size + sizeof(struct moonbit_valtype_array_header);
   struct moonbit_object *obj = (struct moonbit_object *)MOONBIT_MALLOC_RAW(total_size);
   *(uint64_t *)obj = (uint64_t)layout_meta;
   obj = (struct moonbit_object *)(((uint64_t *)obj) + 1);

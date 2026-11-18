@@ -23,6 +23,7 @@ typedef FILE_ID_BOTH_DIR_INFO sys_dirent;
 #elif defined(__MACH__)
 
 #include <stdio.h>
+#include <limits.h>
 #include <sys/attr.h>
 #include <sys/vnode.h>
 
@@ -41,6 +42,7 @@ typedef struct __attribute__((packed, aligned(4))) {
 #include <stdint.h>
 #include <string.h>
 #include <dirent.h>
+#include <limits.h>
 
 // glibc wrapper for this does not exist until 2.30,
 // so manually define for compatibility sake.
