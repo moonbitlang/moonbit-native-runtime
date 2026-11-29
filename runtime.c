@@ -451,10 +451,10 @@ process_new_object:
           case MOONBIT_REGULAR_LAYOUT_CLASS_SCALAR:
             goto back_to_parent;
           case MOONBIT_REGULAR_LAYOUT_CLASS_EXTERNAL: {
-            int32_t const payload_size = meta & MOONBIT_EXTERNAL_PAYLOAD_SIZE_MASK;
-            void (**addr_of_finalize)(void *) =
-                (void (**)(void *))((uint8_t *)obj + payload_size);
-            (**addr_of_finalize)(obj);
+            uint32_t const payload_size = meta & MOONBIT_EXTERNAL_PAYLOAD_SIZE_MASK;
+            void (*finalize)(void *);
+            memcpy(&finalize, (uint8_t *)obj + payload_size, sizeof(finalize));
+            finalize(obj);
             goto back_to_parent;
           }
           case MOONBIT_REGULAR_LAYOUT_CLASS_INDEXED: {
@@ -1533,12 +1533,13 @@ MOONBIT_EXPORT void *moonbit_make_ref_valtype_array_raw(int32_t len,
 
 MOONBIT_EXPORT void *moonbit_make_external_object(void (*finalize)(void *self),
                                                   uint32_t payload_size) {
-  void *result = moonbit_malloc(sizeof(void (*)(void *)) + payload_size);
+  if (payload_size > MOONBIT_EXTERNAL_PAYLOAD_SIZE_MASK) {
+    moonbit_panic();
+  }
+  void *result = moonbit_malloc(sizeof(finalize) + (size_t)payload_size);
   Moonbit_set_meta(Moonbit_object_header(result),
                    Moonbit_make_external_object_header(payload_size));
-  void (**addr_of_finalize)(void *) =
-      (void (**)(void *))((uint8_t *)result + payload_size);
-  *addr_of_finalize = finalize;
+  memcpy((uint8_t *)result + payload_size, &finalize, sizeof(finalize));
   return result;
 }
 
