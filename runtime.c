@@ -1078,6 +1078,25 @@ MOONBIT_EXPORT moonbit_string_t moonbit_make_string_raw(int32_t len) {
   return result;
 }
 
+// A range that covers the whole of `str` returns `str` itself, as the MoonBit
+// definition does.
+MOONBIT_EXPORT moonbit_string_t
+moonbit_unsafe_string_substring(moonbit_string_t str, int32_t start,
+                                int32_t end) {
+  int32_t str_len = Moonbit_array_length(str);
+  if (start < 0 || end < start || end > str_len) {
+    moonbit_panic();
+  }
+  if (start == 0 && end == str_len) {
+    moonbit_incref(str);
+    return str;
+  }
+  int32_t len = end - start;
+  moonbit_string_t result = moonbit_make_string_raw(len);
+  memcpy(result, str + start, (size_t)len * sizeof(uint16_t));
+  return result;
+}
+
 MOONBIT_EXPORT moonbit_bytes_t moonbit_make_bytes_raw(int32_t len) {
   moonbit_bytes_t result = (moonbit_bytes_t)moonbit_malloc_array(
     moonbit_BLOCK_KIND_VAL_ARRAY,

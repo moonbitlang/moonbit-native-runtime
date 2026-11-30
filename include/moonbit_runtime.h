@@ -53,6 +53,12 @@ static inline int32_t moonbit_is_unique_ptr_inlined(void *ptr) {
 
 MOONBIT_EXPORT int32_t moonbit_is_unique_ptr(void *ptr);
 
+// `String::unsafe_substring`: the code units `[start, end)` of `str` as a
+// string. Borrows `str`.
+MOONBIT_EXPORT moonbit_string_t
+moonbit_unsafe_string_substring(moonbit_string_t str, int32_t start,
+                                int32_t end);
+
 #ifdef MOONBIT_RC_BOUND_CHECK
 #define Moonbit_check_rc_count_for_increase(header)                            \
   do {                                                                         \

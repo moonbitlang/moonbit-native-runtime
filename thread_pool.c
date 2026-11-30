@@ -173,6 +173,13 @@ int32_t moonbit_rt_job_get_err(void *job) {
   return JOB_HEADER(job)->err;
 }
 
+MOONBIT_EXPORT
+void moonbit_rt_run_job(void *job_obj) {
+  struct job *job = JOB_HEADER(job_obj);
+  job->err = 0;
+  job->ret = job->worker(job->payload, &job->err);
+}
+
 // =======================================================
 // =================== the thread pool ===================
 // =======================================================
