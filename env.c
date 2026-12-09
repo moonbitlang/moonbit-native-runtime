@@ -231,6 +231,40 @@ MOONBIT_EXPORT void moonbit_runtime_init(int argc, char **argv) {
   moonbit_allocator_init();
 }
 
+// ========= random bytes API ==========
+
+MOONBIT_EXPORT int32_t moonbit_random_fill(moonbit_bytes_t buf, int32_t offset,
+                                         int32_t len) {
+#ifdef MOONBIT_NATIVE_NO_SYS_HEADER
+  return 0;
+#else
+  if (len == 0) return 1;
+  buf += offset;
+#if defined(_MSC_VER)
+  NTSTATUS status =
+      BCryptGenRandom(NULL, buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  return status != 0 ? -1 : 1;
+#elif defined(_WIN32)
+  for (int32_t i = 0; i < len;) {
+    unsigned int word;
+    if (rand_s(&word) != 0) return -1;
+    int32_t copy = (len - i < 4) ? (len - i) : 4;
+    memcpy(buf + i, &word, copy);
+    i += copy;
+  }
+  return 1;
+#else
+  for (int32_t i = 0; i < len;) {
+    size_t chunk = (size_t)(len - i);
+    if (chunk > 256) chunk = 256;
+    if (getentropy(buf + i, chunk) != 0) return -1;
+    i += (int32_t)chunk;
+  }
+  return 1;
+#endif
+#endif
+}
+
 // ========= random seed API ==========
 
 MOONBIT_EXPORT int32_t moonbit_rt_get_random(moonbit_bytes_t buf) {

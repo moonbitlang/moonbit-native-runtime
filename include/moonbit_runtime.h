@@ -24,6 +24,12 @@
 
 #include "moonbit.h"
 
+// Borrows buf. Shared primitive status: 1 = filled, 0 = unavailable, -1 = failed.
+// The caller must supply a valid offset/length range. Bytes outside it are
+// unchanged. Unavailable leaves buf unchanged; failure may modify the range.
+MOONBIT_EXPORT int32_t moonbit_random_fill(moonbit_bytes_t buf, int32_t offset,
+                                         int32_t len);
+
 #ifndef MOONBIT_TRIAL_DELETION
 #define MOONBIT_TRIAL_DELETION 0
 #endif

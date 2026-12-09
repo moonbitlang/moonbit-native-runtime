@@ -1552,6 +1552,11 @@ MOONBIT_EXPORT void *moonbit_make_ref_valtype_array_raw(int32_t len,
 
 MOONBIT_EXPORT void *moonbit_make_external_object(void (*finalize)(void *self),
                                                   uint32_t payload_size) {
+  if (payload_size > MOONBIT_EXTERNAL_PAYLOAD_SIZE_MASK - sizeof(void*) + 1) {
+    moonbit_panic();
+  }
+  // align payload size to pointer size
+  payload_size = (payload_size + (sizeof(void*) - 1)) & ~(sizeof(void*) - 1);
   void *result = moonbit_malloc(sizeof(void (*)(void *)) + payload_size);
   Moonbit_set_meta(Moonbit_object_header(result),
                    Moonbit_make_external_object_header(payload_size));
